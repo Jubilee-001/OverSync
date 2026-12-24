@@ -5,8 +5,10 @@ import RefundDialog from '../features/refund/RefundDialog';
 import CopyableIdentifier from './CopyableIdentifier';
 import OrderStaleBanner from './OrderStaleBanner';
 import HtlcReceiptCard from './HtlcReceiptCard';
+import SafeExternalLink from './SafeExternalLink';
 import { classifyOrderFreshness } from '../lib/orderFreshness';
 import { buildHtlcReceipt } from '../lib/parseHtlcReceipt';
+import { groupPendingRefunds, type RefundWindow } from '../lib/refundWindow';
 import {
   buildHistoryQuery,
   historyErrorFromResponse,
@@ -19,6 +21,7 @@ import {
   isRealHash,
   isRealTransaction,
   mapCoordinatorOrderToTransaction,
+  mergeTransactions,
   type Transaction,
 } from '../lib/orderRecovery';
 
@@ -43,12 +46,17 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
   const [isLoading, setIsLoading] = useState(false);
   const [filter, setFilter] = useState<'all' | 'pending' | 'completed' | 'cancelled'>('all');
   const [refundTarget, setRefundTarget] = useState<Transaction | null>(null);
+  /** Id of the refund-window entry whose matching history row is focused/highlighted. */
+  const [refundHighlightedId, setRefundHighlightedId] = useState<string | null>(null);
   const [manualRefundingIds, setManualRefundingIds] = useState<Set<string>>(() => new Set());
   const [expandedTxIds, setExpandedTxIds] = useState<Set<string>>(new Set());
   const [receiptOpenIds, setReceiptOpenIds] = useState<Set<string>>(() => new Set());
   // Opaque token for the next page, issued by the coordinator. Never built here.
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  // Clock used to classify refund windows; ticked so groups update as
+  // deadlines pass. Reset whenever the connected accounts change.
+  const [refundWindowNowMs, setRefundWindowNowMs] = useState<number>(() => Date.now());
   // Mirrors `transactions` so a page can be folded into the list that is
   // actually on screen. Paging must accumulate, and reading `transactions`
   // from the fetch callback's closure would fold into a stale list.
@@ -141,9 +149,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       const base = seedFromCache
         ? mergeHistoryPage<Transaction>(transactionsRef.current, local)
         : transactionsRef.current;
-      const merged = mergeHistoryPage<Transaction>(base, remote).sort(
-        (a, b) => b.timestamp - a.timestamp
-      );
+      const merged = mergeTransactions(base, remote);
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
       } catch (err) {
@@ -182,6 +188,15 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     commitTransactions(loadFromStorage());
     void fetchHistoryPage(null, true);
   }, [loadFromStorage, fetchHistoryPage, commitTransactions]);
+
+  // Tick the refund-window clock so groups update as deadlines pass, and
+  // reset it whenever the connected accounts change.
+  useEffect(() => {
+    setRefundWindowNowMs(Date.now());
+    setRefundHighlightedId(null);
+    const timer = setInterval(() => setRefundWindowNowMs(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [ethAddress, stellarAddress]);
 
   const getStatusColor = (status: Transaction['status']) => {
     switch (status) {
@@ -229,6 +244,14 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     filter === 'all' || tx.status === filter
   );
 
+  // Read-only refund-window view built from the loaded pending orders using
+  // the existing refund rules (refund opens after the source timelock
+  // expires) for both directions. Groups update as `refundWindowNowMs`
+  // passes each deadline and reset when the connected accounts change.
+  const pendingTransactions = transactions.filter((tx) => tx.status === 'pending');
+  const refundGroups = groupPendingRefunds(pendingTransactions, refundWindowNowMs);
+  const hasPendingRefunds = pendingTransactions.length > 0;
+
   const getEtherscanUrl = (txHash: string): string => {
     const base = isTestnet() ? 'https://sepolia.etherscan.io' : 'https://etherscan.io';
     return `${base}/tx/${txHash}`;
@@ -270,6 +293,38 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       return next;
     });
   };
+
+  /**
+   * Switch the history filter and clear any refund-row highlight, so a user
+   * filter change never leaves a stale highlight behind.
+   */
+  const setHistoryFilter = useCallback((key: typeof filter) => {
+    setFilter(key);
+    setRefundHighlightedId(null);
+  }, []);
+
+  /**
+   * Reveal and focus the history row that matches a refund-window entry.
+   *
+   * The entry list only contains pending orders, but the active filter may hide
+   * pending rows (e.g. "Completed"), so we switch to "all" first, then scroll
+   * into view and focus the matching row once it has rendered.
+   */
+  const scrollToRefundRow = useCallback((txId: string) => {
+    setFilter('all');
+    setRefundHighlightedId(txId);
+  }, []);
+
+  useEffect(() => {
+    if (!refundHighlightedId) return;
+    const el = document.getElementById(`refund-row-${refundHighlightedId}`);
+    if (el) {
+      if (typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      el.focus({ preventScroll: true });
+    }
+  }, [refundHighlightedId]);
 
   /**
    * A pending ETH→XLM swap is "refundable" once we have all three on-chain
@@ -410,7 +465,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         ].map(({ key, label }) => (
           <button
             key={key}
-            onClick={() => setFilter(key as any)}
+            onClick={() => setHistoryFilter(key as any)}
             className={`whitespace-nowrap rounded-full px-4 py-2 text-sm font-semibold transition-colors ${
               filter === key
                 ? 'brand-cta'
@@ -422,17 +477,70 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         ))}
       </div>
 
-      {cursor && !isLoading && (
-        <button
-          onClick={refreshFromCoordinator}
-          disabled={isLoading}
-          className="button-hover-scale flex items-center justify-center gap-2 rounded-full border border-cyan-200/30 bg-cyan-200/[0.12] px-4 py-2 text-sm font-semibold text-cyan-50 shadow-[0_12px_34px_rgba(0,226,255,0.12)] transition hover:border-cyan-100/45 hover:bg-cyan-200/[0.18] disabled:opacity-60"
-        >
-          <ArrowRight className={`h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} />
-          Load More
-        </button>
+      {hasPendingRefunds && (
+        <div className="mb-4 shrink-0 rounded-2xl border border-white/10 bg-white/[0.035] p-4">
+          <h3 className="text-xs uppercase tracking-[0.22em] text-slate-400 mb-3">Refund window</h3>
+          {([["upcoming", "Upcoming"], ["currently-eligible", "Eligible now"], ["unknown", "Unknown"]] as const).map(
+            ([key, label]) => {
+              const items = refundGroups[key as RefundWindow];
+              if (items.length === 0) return null;
+              return (
+                <div key={key} className="mb-3 last:mb-0">
+                  <p className="text-sm font-semibold text-slate-300 mb-1">
+                    {label} ({items.length})
+                  </p>
+                  <div className="space-y-1">
+                    {items.map((item) => {
+                      const tx = pendingTransactions.find((t) => t.id === item.txId);
+                      const canAct =
+                        (tx && canRefund(tx)) || (tx && canManualRefundXlm(tx));
+                      return (
+                        <div
+                          key={item.txId}
+                          className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-white/10 bg-white/[0.02] text-sm"
+                        >
+                          <div className="flex items-center gap-2">
+                            <button
+                              onClick={() => scrollToRefundRow(item.txId)}
+                              aria-label={`Go to transaction ${item.txId}`}
+                              className="text-slate-400 underline underline-offset-4 hover:text-cyan-400 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 rounded-md px-1"
+                            >
+                              {item.txId}
+                            </button>
+                            <span className="text-xs text-slate-500">{item.direction}</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`px-2 py-0.5 rounded text-xs ${
+                                item.window === "currently-eligible"
+                                  ? "text-emerald-300 bg-emerald-500/10 border border-emerald-500/20"
+                                  : item.window === "upcoming"
+                                  ? "text-cyan-300 bg-cyan-500/10 border border-cyan-500/20"
+                                  : "text-slate-500 bg-white/5 border border-white/10"
+                              }`}
+                            >
+                              {item.window}
+                            </span>
+                            {canAct && tx && (
+                              <button
+                                onClick={() => setRefundTarget(tx)}
+                                className="flex items-center gap-1 rounded border border-white/10 bg-white/[0.05] px-2 py-0.5 text-xs text-slate-300 hover:bg-white/[0.1] disabled:opacity-50"
+                                disabled={manualRefundingIds.has(tx.id)}
+                              >
+                                {item.window === "currently-eligible" ? "Refund" : "Refund"}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            }
+          )}
+        </div>
       )}
-
       <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain pr-1">
         {filteredTransactions.length === 0 ? (
           <div className="rounded-2xl border border-white/10 bg-white/[0.035] py-12 text-center">
@@ -448,7 +556,11 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
           filteredTransactions.map((tx) => (
             <div
               key={tx.id}
-              className="rounded-2xl border border-white/10 bg-white/[0.045] p-4 transition hover:border-cyan-200/20 hover:bg-white/[0.065]"
+              id={`refund-row-${tx.id}`}
+              tabIndex={-1}
+              className={`rounded-2xl border border-white/10 bg-white/[0.045] p-4 transition hover:border-cyan-200/20 hover:bg-white/[0.065] ${
+                refundHighlightedId === tx.id ? 'ring-2 ring-cyan-400' : ''
+              }`}
             >
               <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="flex items-center gap-3">
@@ -464,17 +576,15 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                 <div className="flex flex-wrap items-center gap-1.5">
                   {tx.ethTxHash && isRealHash(tx.ethTxHash) && (
                     <div className="flex items-center gap-1">
-                      <a
+                      <SafeExternalLink
                         href={getEtherscanUrl(tx.ethTxHash)}
-                        target="_blank"
-                        rel="noopener noreferrer"
                         className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
                         title="View on Etherscan"
                       >
                         <img src="/images/eth.png" alt="ETH" className="h-3.5 w-3.5" />
                         <span>Etherscan</span>
                         <ExternalLink className="h-3 w-3 opacity-70" />
-                      </a>
+                      </SafeExternalLink>
                       <CopyableIdentifier
                         value={tx.ethTxHash}
                         hideDisplay
@@ -484,17 +594,15 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                   )}
                   {tx.stellarTxHash && isRealHash(tx.stellarTxHash) && (
                     <div className="flex items-center gap-1">
-                      <a
+                      <SafeExternalLink
                         href={getStellarExplorerUrl(tx.stellarTxHash)}
-                        target="_blank"
-                        rel="noopener noreferrer"
                         className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
                         title="View on Stellar Expert"
                       >
                         <img src="/images/xlm.png" alt="XLM" className="h-3.5 w-3.5" />
                         <span>Stellar Expert</span>
                         <ExternalLink className="h-3.5 w-3.5 opacity-70" />
-                      </a>
+                      </SafeExternalLink>
                       <CopyableIdentifier
                         value={tx.stellarTxHash}
                         hideDisplay
@@ -565,10 +673,8 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                   )}
                   {tx.refundTxHash && (
                     <div className="flex items-center gap-1">
-                      <a
+                      <SafeExternalLink
                         href={getRefundExplorerUrl(tx)}
-                        target="_blank"
-                        rel="noopener noreferrer"
                         className="flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25"
                         title={`Refund settled on ${getRefundNetworkLabel(tx)}. Click to view the refund transaction.`}
                       >
@@ -580,7 +686,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                           className="h-3.5 w-3.5"
                         />
                         <span>{getRefundNetworkLabel(tx)}</span>
-                      </a>
+                      </SafeExternalLink>
                       <CopyableIdentifier
                         value={tx.refundTxHash}
                         hideDisplay

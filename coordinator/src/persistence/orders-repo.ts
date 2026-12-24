@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import type { Database } from "./db.js";
+import { toStorageError, type Database } from "./db.js";
 import type {
   OrderFailureCode,
   OrderTransitionAction
@@ -89,6 +89,44 @@ export interface OrderMetrics {
   refundedOrders: number;
   staleExpiredOrders: number;
   lastUpdatedTimestamp: number | null;
+}
+
+/** One row of the status × direction aggregate: label values contain no addresses, order ids, or amounts. */
+export interface OrderCountByStatusDirection {
+  status: string;
+  direction: string;
+  count: number;
+}
+
+/** Lifecycle stages the coordinator persists. Kept in sync with the `orders.status` CHECK constraint. */
+export const KNOWN_ORDER_STATUSES: readonly OrderStatus[] = [
+  "announced",
+  "src_locked",
+  "dst_locked",
+  "secret_revealed",
+  "completed",
+  "refunded",
+  "failed",
+  "expired"
+];
+
+/** The two fill directions the coordinator serves. */
+export const KNOWN_ORDER_DIRECTIONS: readonly Direction[] = ["eth_to_xlm", "xlm_to_eth"];
+
+/**
+ * Normalize a status value read from the store into a safe metric label.
+ * Anything outside the known lifecycle set is bucketed under "unknown"
+ * instead of being dropped or crashing the scrape.
+ */
+export function normalizeStatusLabel(value: string): string {
+  return KNOWN_ORDER_STATUSES.includes(value as OrderStatus) ? value : "unknown";
+}
+
+/**
+ * Normalize a direction value read from the store into a safe metric label.
+ */
+export function normalizeDirectionLabel(value: string): string {
+  return KNOWN_ORDER_DIRECTIONS.includes(value as Direction) ? value : "unknown";
 }
 
 export interface OrderTransitionSummary {
@@ -237,6 +275,7 @@ export class OrdersRepository {
   private readonly updateSecret: Statement;
   private readonly completedOrderRows: Statement;
   private readonly metricsByStatus: Statement;
+  private readonly metricsByStatusDirection: Statement;
   private readonly metricsTotal: Statement;
   private readonly metricsLastUpdated: Statement;
     // Opt-in fixture reset/remove path (issue #161). Only ever returns rows
@@ -356,6 +395,14 @@ export class OrdersRepository {
     this.metricsByStatus = db.prepare(
       "SELECT status, COUNT(*) as count FROM orders GROUP BY status"
     );
+    // Aggregate grouped by lifecycle stage and direction. The database does
+    // the counting — full order objects are never scanned into memory — and
+    // the CHECK constraints on `orders(status, direction)` keep the label
+    // set bounded; unknown values are normalized by normalizeStatusLabel /
+    // normalizeDirectionLabel.
+    this.metricsByStatusDirection = db.prepare(
+      "SELECT status, direction, COUNT(*) as count FROM orders GROUP BY status, direction"
+    );
     this.metricsTotal = db.prepare(
       "SELECT COUNT(*) as count FROM orders"
     );
@@ -437,31 +484,43 @@ export class OrdersRepository {
   }
 
   private async run(stmt: Statement, ...params: any[]): Promise<StatementResult> {
-    const asyncStmt = stmt as AsyncCapableStatement;
-    if (asyncStmt.runAsync) {
-      return asyncStmt.runAsync(...params);
+    try {
+      const asyncStmt = stmt as AsyncCapableStatement;
+      if (asyncStmt.runAsync) {
+        return await asyncStmt.runAsync(...params);
+      }
+      const result = stmt.run(...params);
+      return {
+        changes: Number(result.changes),
+        lastInsertRowid: Number(result.lastInsertRowid)
+      };
+    } catch (error) {
+      throw toStorageError(error);
     }
-    const result = stmt.run(...params);
-    return {
-      changes: Number(result.changes),
-      lastInsertRowid: Number(result.lastInsertRowid)
-    };
   }
 
   private async get<T>(stmt: Statement, ...params: any[]): Promise<T | undefined> {
-    const asyncStmt = stmt as AsyncCapableStatement;
-    if (asyncStmt.getAsync) {
-      return ((await asyncStmt.getAsync(...params)) ?? undefined) as T | undefined;
+    try {
+      const asyncStmt = stmt as AsyncCapableStatement;
+      if (asyncStmt.getAsync) {
+        return ((await asyncStmt.getAsync(...params)) ?? undefined) as T | undefined;
+      }
+      return stmt.get(...params) as T | undefined;
+    } catch (error) {
+      throw toStorageError(error);
     }
-    return stmt.get(...params) as T | undefined;
   }
 
   private async all<T>(stmt: Statement, ...params: any[]): Promise<T[]> {
-    const asyncStmt = stmt as AsyncCapableStatement;
-    if (asyncStmt.allAsync) {
-      return (await asyncStmt.allAsync(...params)) as T[];
+    try {
+      const asyncStmt = stmt as AsyncCapableStatement;
+      if (asyncStmt.allAsync) {
+        return (await asyncStmt.allAsync(...params)) as T[];
+      }
+      return stmt.all(...params) as T[];
+    } catch (error) {
+      throw toStorageError(error);
     }
-    return stmt.all(...params) as T[];
   }
 
   /** Returns the public id of the new order. */
@@ -694,6 +753,25 @@ export class OrdersRepository {
       staleExpiredOrders,
       lastUpdatedTimestamp: lastUpdatedRow?.ts ?? null
     };
+  }
+
+  /**
+   * Order counts grouped by lifecycle stage and direction.
+   *
+   * The database does the grouping with `GROUP BY status, direction`, so no
+   * full order objects are scanned into memory. Label values are normalized
+   * so unknown statuses/directions land in an explicit "unknown" bucket
+   * instead of being dropped.
+   */
+  async getOrderCountsByStatusAndDirection(): Promise<OrderCountByStatusDirection[]> {
+    const rows = await this.all<{ status: string; direction: string; count: string }>(
+      this.metricsByStatusDirection
+    );
+    return rows.map((r) => ({
+      status: normalizeStatusLabel(r.status),
+      direction: normalizeDirectionLabel(r.direction),
+      count: Number(r.count)
+    }));
   }
 
   async getCompletedOrderSnapshots(): Promise<OrderSnapshot[]> {
